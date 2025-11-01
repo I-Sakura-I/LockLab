@@ -23,32 +23,53 @@
 #include "fs.h"
 #include "buf.h"
 
+#define NBUCKETS 13
+
 struct {
-  struct spinlock lock;
+  // 每个哈希桶一个锁
+  struct spinlock lock[NBUCKETS];
   struct buf buf[NBUF];
 
-  // Linked list of all buffers, through prev/next.
-  // Sorted by how recently the buffer was used.
-  // head.next is most recent, head.prev is least.
-  struct buf head;
+  // 哈希桶的头节点
+  struct buf hashbucket[NBUCKETS];
 } bcache;
+
+static uint
+hash(uint blockno)
+{
+  return blockno % NBUCKETS;
+}
 
 void
 binit(void)
 {
   struct buf *b;
 
-  initlock(&bcache.lock, "bcache");
+  
+  // 初始化 NBUCKETS 个桶锁
+  for(int i = 0; i < NBUCKETS; i++){
+    initlock(&bcache.lock[i], "bcache_bucket");
+  }
 
-  // Create linked list of buffers
-  bcache.head.prev = &bcache.head;
-  bcache.head.next = &bcache.head;
+  // 初始化 NBUCKETS 个哈希桶链表头
+  for(int i = 0; i < NBUCKETS; i++){
+    bcache.hashbucket[i].prev = &bcache.hashbucket[i];
+    bcache.hashbucket[i].next = &bcache.hashbucket[i];
+  }
+
+  // 将所有 NBUF 个缓冲区链接到第一个桶
   for(b = bcache.buf; b < bcache.buf+NBUF; b++){
-    b->next = bcache.head.next;
-    b->prev = &bcache.head;
+    b->next = bcache.hashbucket[0].next;
+    b->prev = &bcache.hashbucket[0];
     initsleeplock(&b->lock, "buffer");
-    bcache.head.next->prev = b;
-    bcache.head.next = b;
+    bcache.hashbucket[0].next->prev = b;
+    bcache.hashbucket[0].next = b;
+    
+    // 初始化时设置 blockno 为 0，dev 为 0，valid 为 0
+    b->blockno = 0; 
+    b->dev = 0;
+    b->valid = 0;
+    b->refcnt = 0;
   }
 }
 
@@ -59,32 +80,100 @@ static struct buf*
 bget(uint dev, uint blockno)
 {
   struct buf *b;
+  
+  int i = hash(blockno); // 计算目标桶
 
-  acquire(&bcache.lock);
+retry:
+  acquire(&bcache.lock[i]);
 
+  // 搜索哈希桶
   // Is the block already cached?
-  for(b = bcache.head.next; b != &bcache.head; b = b->next){
+  for(b = bcache.hashbucket[i].next; b != &bcache.hashbucket[i]; b = b->next){
     if(b->dev == dev && b->blockno == blockno){
       b->refcnt++;
-      release(&bcache.lock);
+      release(&bcache.lock[i]);
       acquiresleep(&b->lock);
       return b;
     }
   }
 
-  // Not cached.
-  // Recycle the least recently used (LRU) unused buffer.
-  for(b = bcache.head.prev; b != &bcache.head; b = b->prev){
+  // 未命中：在 bcache.buf 数组中查找一个 refcnt==0 的块
+
+  for(b = bcache.buf; b < bcache.buf + NBUF; b++) {
     if(b->refcnt == 0) {
-      b->dev = dev;
-      b->blockno = blockno;
-      b->valid = 0;
-      b->refcnt = 1;
-      release(&bcache.lock);
-      acquiresleep(&b->lock);
-      return b;
+      // 找到一个空闲块 b
+      int j = hash(b->blockno); // 计算 b 当前所在的桶
+
+      if(i == j) {
+        // 空闲块 b 就在我们已经锁住的桶 i 中，无需额外加锁，直接重用
+
+        b->dev = dev;
+        b->blockno = blockno;
+        b->valid = 0;
+        b->refcnt = 1;
+        
+        release(&bcache.lock[i]);
+        acquiresleep(&b->lock);
+        return b;
+      
+      } else {
+        // 空闲块 b 在 另一个桶 j 中，必须按顺序获取锁以避免死锁
+        
+        if (i < j) {
+          acquire(&bcache.lock[j]);
+          // 此时持有 i 和 j
+        } else { // i > j
+          // 释放 i, 按顺序获取 j, i
+          release(&bcache.lock[i]);
+          acquire(&bcache.lock[j]);
+          acquire(&bcache.lock[i]);
+
+          // 重新获取锁后，检查竞争
+          // b 是否已被用了
+          if(b->refcnt != 0) {
+            release(&bcache.lock[i]);
+            release(&bcache.lock[j]);
+            goto retry; // 重试整个 bget
+          }
+          // 目标块是否已被缓存了
+          struct buf *b_check;
+          for(b_check = bcache.hashbucket[i].next; b_check != &bcache.hashbucket[i]; b_check = b_check->next){
+            if(b_check->dev == dev && b_check->blockno == blockno){
+              b_check->refcnt++;
+              release(&bcache.lock[i]);
+              release(&bcache.lock[j]);
+              acquiresleep(&b_check->lock);
+              return b_check;
+            }
+          }
+        }
+
+        // 此时我们安全地持有了 lock[i] 和 lock[j]
+        
+        // 从桶 j 解链
+        b->prev->next = b->next;
+        b->next->prev = b->prev;
+        release(&bcache.lock[j]); // 释放桶 j 的锁
+
+        // 更新 b 并将其链接到桶 i
+        b->dev = dev;
+        b->blockno = blockno;
+        b->valid = 0;
+        b->refcnt = 1;
+        
+        b->next = bcache.hashbucket[i].next;
+        b->prev = &bcache.hashbucket[i];
+        bcache.hashbucket[i].next->prev = b;
+        bcache.hashbucket[i].next = b;
+        
+        release(&bcache.lock[i]);
+        acquiresleep(&b->lock);
+        return b;
+      }
     }
   }
+  
+  release(&bcache.lock[i]);
   panic("bget: no buffers");
 }
 
@@ -121,33 +210,25 @@ brelse(struct buf *b)
 
   releasesleep(&b->lock);
 
-  acquire(&bcache.lock);
+  // 废除 LRU 链表，现在只需要获取桶锁并减少 refcnt
+  int i = hash(b->blockno);
+  acquire(&bcache.lock[i]);
   b->refcnt--;
-  if (b->refcnt == 0) {
-    // no one is waiting for it.
-    b->next->prev = b->prev;
-    b->prev->next = b->next;
-    b->next = bcache.head.next;
-    b->prev = &bcache.head;
-    bcache.head.next->prev = b;
-    bcache.head.next = b;
-  }
-  
-  release(&bcache.lock);
+  release(&bcache.lock[i]);
 }
 
 void
 bpin(struct buf *b) {
-  acquire(&bcache.lock);
+  int i = hash(b->blockno);
+  acquire(&bcache.lock[i]);
   b->refcnt++;
-  release(&bcache.lock);
+  release(&bcache.lock[i]);
 }
 
 void
 bunpin(struct buf *b) {
-  acquire(&bcache.lock);
+  int i = hash(b->blockno);
+  acquire(&bcache.lock[i]);
   b->refcnt--;
-  release(&bcache.lock);
+  release(&bcache.lock[i]);
 }
-
-
